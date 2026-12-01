@@ -27,11 +27,45 @@ export interface ServerDeps {
   logger?: boolean;
   /** 있으면 `GET /sse/metrics` 로 이 지표 상태를 흘린다. */
   metrics?: MetricsState;
+  /** 연결·메시지 한도. 빠진 값은 WS_LIMITS 기본값을 쓴다. */
+  limits?: Partial<WsLimits>;
+  /** 메시지 속도 계산용 시계(밀리초). 테스트에서 바꿔 끼운다. */
+  clock?: () => number;
 }
+
+/**
+ * /ws 는 Origin 만 확인하고 열린다. 브라우저가 아닌 클라이언트는 Origin 을 마음대로 보낼 수 있어서,
+ * 작은 메시지 하나가 DB 조회와 큰 응답으로 불어나지 않도록 연결 단위로 한도를 건다.
+ * 정상 화면은 25초마다 ping 하나, CCTV 를 누를 때 cctv.request 하나 정도만 보낸다.
+ */
+export interface WsLimits {
+  /** 서버 전체 동시 연결 수. 넘으면 새 연결을 1013 으로 닫는다. */
+  maxConnections: number;
+  /** 클라이언트 메시지 한 개의 최대 크기. 넘으면 ws 가 1009 로 닫는다. */
+  maxPayloadBytes: number;
+  /** 연결마다 한 번에 몰아 보낼 수 있는 메시지 수. */
+  burst: number;
+  /** 그 뒤로 초당 다시 채워지는 메시지 수. 다 쓰면 1008 로 닫는다. */
+  refillPerSec: number;
+  /** 연결마다 처리 대기 중인 작업 수 상한. 넘으면 1013 으로 닫는다. */
+  maxPendingJobs: number;
+  /** 상대가 읽지 않아 쌓인 송신 버퍼 상한. 넘으면 1013 으로 닫는다(재접속 때 lastId 로 따라잡는다). */
+  maxBufferedBytes: number;
+}
+
+export const WS_LIMITS: WsLimits = {
+  maxConnections: 500,
+  maxPayloadBytes: 4 * 1024,
+  burst: 20,
+  refillPerSec: 1,
+  maxPendingJobs: 100,
+  maxBufferedBytes: 1024 * 1024,
+};
 
 const DAILY_REFRESH_LIMIT = 10;
 const IDLE_CLOSE_CODE = 4000;
 const POLICY_VIOLATION = 1008;
+const TRY_AGAIN_LATER = 1013;
 
 /** `?lastId=<n>` 을 읽는다. 0 이상의 정수가 아니면 없는 것으로 본다. */
 function parseLastId(query: unknown): number | null {
@@ -48,9 +82,12 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
   const quota = deps.quota ?? createDailyQuota(DAILY_REFRESH_LIMIT);
   const idleMs = deps.idleMs ?? 120_000;
   const allowed = new Set(deps.allowedOrigins);
+  const limits: WsLimits = { ...WS_LIMITS, ...deps.limits };
+  const clock = deps.clock ?? Date.now;
+  let connections = 0;
 
   const app = Fastify({ logger: deps.logger ? { level: 'info' } : false });
-  await app.register(fastifyWebsocket);
+  await app.register(fastifyWebsocket, { options: { maxPayload: limits.maxPayloadBytes } });
 
   app.get('/health', async () => ({ ok: true }));
   if (deps.metrics) registerSse(app, deps.metrics, deps.allowedOrigins);
@@ -61,9 +98,19 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
       socket.close(POLICY_VIOLATION, 'origin not allowed');
       return;
     }
+    if (connections >= limits.maxConnections) {
+      socket.close(TRY_AGAIN_LATER, 'server busy');
+      return;
+    }
+    connections += 1;
 
     const send = (m: ServerMessage) => {
-      if (socket.readyState === socket.OPEN) socket.send(JSON.stringify(m));
+      if (socket.readyState !== socket.OPEN) return;
+      if (socket.bufferedAmount > limits.maxBufferedBytes) {
+        socket.close(TRY_AGAIN_LATER, 'slow consumer');
+        return;
+      }
+      socket.send(JSON.stringify(m));
     };
 
     let idle: ReturnType<typeof setTimeout> | undefined;
@@ -78,11 +125,40 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
     // 주소에 lastId 가 있으면 첫 작업 안에서 hello 바로 뒤에 resume 한다. 클라이언트가 onopen 에서
     // resume 을 보내던 때는 그 왕복 사이의 브로드캐스트가 lastId 를 앞질러 resume 응답이 버려졌다.
     let chain: Promise<void> = Promise.resolve();
+    let pending = 0;
     const enqueue = (job: () => Promise<void>) => {
-      chain = chain.then(job).catch((e) => req.log.warn(`ws 처리 실패 code=${errorCode(e)}`));
+      if (socket.readyState !== socket.OPEN) return;
+      if (pending >= limits.maxPendingJobs) {
+        socket.close(TRY_AGAIN_LATER, 'too many pending');
+        return;
+      }
+      pending += 1;
+      chain = chain
+        .then(job)
+        .catch((e) => req.log.warn(`ws 처리 실패 code=${errorCode(e)}`))
+        .finally(() => {
+          pending -= 1;
+        });
+    };
+
+    // 토큰 버킷: burst 만큼 몰아 보낼 수 있고, 초당 refillPerSec 개씩 다시 찬다.
+    let tokens = limits.burst;
+    let lastRefill = clock();
+    const takeToken = (): boolean => {
+      const t = clock();
+      tokens = Math.min(limits.burst, tokens + ((t - lastRefill) / 1000) * limits.refillPerSec);
+      lastRefill = t;
+      if (tokens < 1) return false;
+      tokens -= 1;
+      return true;
     };
 
     socket.on('message', (data) => {
+      if (socket.readyState !== socket.OPEN) return;
+      if (!takeToken()) {
+        socket.close(POLICY_VIOLATION, 'rate limit');
+        return;
+      }
       touch();
       const msg = parseClientMessage(String(data));
       if (!msg) return; // 잘못된 메시지는 무시하고 연결은 유지한다
@@ -100,6 +176,7 @@ export async function buildServer(deps: ServerDeps): Promise<FastifyInstance> {
     // 조회와 등록 사이에 나간 이벤트를 영영 놓친다.
     const leave = hub.add({ push: (m) => enqueue(async () => send(m)) });
     socket.on('close', () => {
+      connections -= 1;
       clearTimeout(idle);
       leave();
     });

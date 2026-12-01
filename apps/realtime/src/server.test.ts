@@ -5,7 +5,7 @@ import { applyIncidentPlan, getCctv, recordRun, upsertCctvs, type Db } from '@tr
 import type { ItsClient } from '@traffic-room/its';
 import { RESUME_LIMIT, parseServerMessage, readTiming, type Cctv, type Incident, type LogEvent, type ServerMessage } from '@traffic-room/shared';
 import type { FastifyInstance } from 'fastify';
-import { buildServer } from './server.ts';
+import { buildServer, type WsLimits } from './server.ts';
 import { createHub } from './hub.ts';
 import { createDailyQuota, refreshCctv } from './cctv-refresh.ts';
 
@@ -31,11 +31,16 @@ afterEach(async () => {
   apps = [];
 });
 
-async function setup(opts: { its?: ItsClient; db?: Db; idleMs?: number; cctvRefresh?: boolean } = {}) {
+async function setup(
+  opts: { its?: ItsClient; db?: Db; idleMs?: number; cctvRefresh?: boolean; limits?: Partial<WsLimits>; clock?: () => number } = {},
+) {
   const db = opts.db ?? (await createTestDb());
   const its = opts.its ?? fakeIts();
   const hub = createHub();
-  const app = await buildServer({ db, its, timing: readTiming({}), now: () => NOW, allowedOrigins: [ORIGIN], hub, idleMs: opts.idleMs, cctvRefresh: opts.cctvRefresh });
+  const app = await buildServer({
+    db, its, timing: readTiming({}), now: () => NOW, allowedOrigins: [ORIGIN], hub,
+    idleMs: opts.idleMs, cctvRefresh: opts.cctvRefresh, limits: opts.limits, clock: opts.clock,
+  });
   await app.ready();
   apps.push(app);
   return { app, db, its, hub };
@@ -310,6 +315,86 @@ describe('websocket', () => {
       expect(await c.next()).toEqual({ id: 7, type: 'incident.arrived', ts: e.emitAt, payload: { incident: inc('x') } });
       expect(await c.next()).toEqual({ id: 8, type: 'incident.cleared', ts: e.emitAt, payload: { key: 'x' } });
     }
+  });
+});
+
+describe('websocket 한도', () => {
+  /** db.query 호출 수를 센다. */
+  function counting(db: Db) {
+    let n = 0;
+    const wrapped: Db = {
+      query: (text, params) => {
+        n += 1;
+        return db.query(text, params);
+      },
+      batch: (stmts) => db.batch(stmts),
+    } as Db;
+    return { db: wrapped, count: () => n };
+  }
+
+  test('메시지를 burst 보다 많이 몰아 보내면 1008 로 닫는다', async () => {
+    const { app } = await setup({ limits: { burst: 3, refillPerSec: 0 } });
+    const c = await connect(app);
+    expect((await c.next()).type).toBe('hello');
+    for (let i = 0; i < 4; i += 1) c.send({ type: 'ping' });
+    expect(await c.closed).toBe(1008);
+  });
+
+  test('시간이 지나면 다시 보낼 수 있다', async () => {
+    let t = 0;
+    const { app } = await setup({ limits: { burst: 1, refillPerSec: 1 }, clock: () => t });
+    const c = await connect(app);
+    expect((await c.next()).type).toBe('hello');
+    c.send({ type: 'ping' });
+    expect((await c.next()).type).toBe('pong');
+    t += 1000;
+    c.send({ type: 'ping' });
+    expect((await c.next()).type).toBe('pong');
+    c.send({ type: 'ping' });
+    expect(await c.closed).toBe(1008);
+  });
+
+  test('resume 를 쏟아 보내도 DB 조회는 burst 만큼만 일어난다', async () => {
+    const base = await createTestDb();
+    const { db, count } = counting(base);
+    const { app } = await setup({ db, limits: { burst: 5, refillPerSec: 0 } });
+    const c = await connect(app);
+    expect((await c.next()).type).toBe('hello');
+    const before = count();
+    for (let i = 0; i < 100; i += 1) c.send({ type: 'resume', lastId: 0 });
+    expect(await c.closed).toBe(1008);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(count() - before).toBeLessThanOrEqual(5);
+  });
+
+  test('동시 연결 수를 넘으면 새 연결을 1013 으로 닫는다', async () => {
+    const { app } = await setup({ limits: { maxConnections: 1 } });
+    const a = await connect(app);
+    expect((await a.next()).type).toBe('hello');
+    const b = await connect(app);
+    expect(await b.closed).toBe(1013);
+    a.ws.terminate();
+    await a.closed;
+    await new Promise((r) => setTimeout(r, 50));
+    const c = await connect(app);
+    expect((await c.next()).type).toBe('hello');
+  });
+
+  test('너무 큰 메시지는 1009 로 닫는다', async () => {
+    const { app } = await setup({ limits: { maxPayloadBytes: 64 } });
+    const c = await connect(app);
+    expect((await c.next()).type).toBe('hello');
+    c.send('x'.repeat(200));
+    expect(await c.closed).toBe(1009);
+  });
+
+  test('긴 cctvId 는 메시지로 받지 않는다', async () => {
+    const { app } = await setup();
+    const c = await connect(app);
+    expect((await c.next()).type).toBe('hello');
+    c.send({ type: 'cctv.request', cctvId: 'a'.repeat(65), refresh: false });
+    c.send({ type: 'ping' });
+    expect((await c.next()).type).toBe('pong');
   });
 });
 

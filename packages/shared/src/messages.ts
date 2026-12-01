@@ -42,7 +42,7 @@ export const serverMessageSchema = z.discriminatedUnion('type', [
 export const clientMessageSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('ping') }),
   z.object({ type: z.literal('resume'), lastId: z.number().int().nonnegative() }),
-  z.object({ type: z.literal('cctv.request'), cctvId: z.string(), refresh: z.boolean() }),
+  z.object({ type: z.literal('cctv.request'), cctvId: z.string().max(64), refresh: z.boolean() }),
 ]);
 
 /**
