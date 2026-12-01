@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from 'vitest';
 import { createTestDb } from '@traffic-room/db/test-db';
 import { countRunsThisMonth, getActiveKeys, getCctvs, recordRun, type Db } from '@traffic-room/db';
-import { ItsError, type ItsClient } from '@traffic-room/its';
+import { ItsError, normalizeEvents, type ItsClient } from '@traffic-room/its';
 import { readTiming, type Cctv, type Incident } from '@traffic-room/shared';
 import { runCctvs } from './run-cctvs.ts';
 import { runEvents } from './run-events.ts';
@@ -45,6 +45,21 @@ describe('runEvents', () => {
     expect(r.status).toBe('failed');
     expect(await getActiveKeys(db)).toEqual(['a']);
     expect(await failedRuns(db)).toBe(1);
+  });
+
+  test('an upstream NUL in a text field no longer fails the whole run', async () => {
+    const db = await createTestDb();
+    const raw = { header: { resultCode: 0 }, body: { items: [
+      { type: '고속도로', eventType: '교통사고', eventDetailType: '추돌', startDate: '20261111100000', coordX: 127.1, coordY: 37.4,
+        roadName: '경부선', roadDrcType: '기점', lanesBlocked: '', message: '정상', endDate: '' },
+      { type: '고속도로', eventType: '교통사고', eventDetailType: '추돌', startDate: '20261111100000', coordX: 127.2, coordY: 37.5,
+        roadName: '경부선', roadDrcType: '종점', lanesBlocked: '', message: 'a\u0000b', endDate: '' },
+    ] } };
+    const its = fakeIts({ events: vi.fn(async () => normalizeEvents(raw)) });
+    const r = await runEvents({ db, its, timing, now: () => at('22:05') });
+    expect(r.status).toBe('ok');
+    expect(await getActiveKeys(db)).toHaveLength(2);
+    expect(await failedRuns(db)).toBe(0);
   });
 
   test('records arrivals and clears across runs', async () => {

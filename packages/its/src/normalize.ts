@@ -4,7 +4,13 @@ import { ItsError } from './client.ts';
 
 type Obj = Record<string, unknown>;
 const isObj = (v: unknown): v is Obj => typeof v === 'object' && v !== null;
-const str = (v: unknown): string => (v == null ? '' : String(v).trim());
+/**
+ * Postgres text 는 U+0000 을 저장하지 못하고, 짝 없는 서로게이트는 UTF-8 로 바꿀 수 없다.
+ * 이런 글자가 든 레코드 하나 때문에 한 번의 수집 배치 전체가 되돌려지지 않도록 여기서 지운다.
+ */
+// oxlint-disable-next-line no-control-regex -- NUL 을 일부러 찾는다.
+const UNSTORABLE = /\u0000|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
+const str = (v: unknown): string => (v == null ? '' : String(v).replace(UNSTORABLE, '').trim());
 const sha1 = (s: string): string => createHash('sha1').update(s).digest('hex').slice(0, 16);
 
 /** 좌표를 숫자로 읽는다. 비었거나 0 이면 null. */
