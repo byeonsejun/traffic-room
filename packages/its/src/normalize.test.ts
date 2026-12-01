@@ -41,6 +41,15 @@ describe('normalizeEvents', () => {
     expect(list[2]!.message).toBe('포트홀');
   });
 
+  test('removes characters Postgres text cannot store (NUL, lone surrogates)', () => {
+    const i = normalizeEvents(one({ message: 'a\u0000b', roadName: '경부\uD800선', detail: '추\uDC00돌' }))[0]!;
+    expect(i.message).toBe('ab');
+    expect(i.roadName).toBe('경부선');
+    expect(i.detail).toBe('추돌');
+    // 짝이 맞는 서로게이트(이모지)는 그대로 둔다.
+    expect(normalizeEvents(one({ message: '사고 🚗' }))[0]!.message).toBe('사고 🚗');
+  });
+
   test('returns an empty list for unexpected shapes', () => {
     expect(normalizeEvents(null)).toEqual([]);
     expect(normalizeEvents({ body: {} })).toEqual([]);
@@ -78,6 +87,13 @@ describe('normalizeCctvs', () => {
     expect(list).toHaveLength(172);
     expect(list.every((c) => c.url.startsWith('https://'))).toBe(true);
     expect(list[0]!.fetchedAt).toBe('2026-11-11T14:00:00.000Z');
+  });
+
+  test('removes NUL from camera names and urls', () => {
+    const list = normalizeCctvs({ response: { data: [
+      { cctvname: 'x\u0000y', cctvurl: 'https://cctv.test/a\u0000.m3u8', coordx: 127, coordy: 37 },
+    ] } }, new Date(0));
+    expect(list[0]).toMatchObject({ name: 'xy', url: 'https://cctv.test/a.m3u8' });
   });
 
   test('drops http urls and rows without coordinates', () => {
