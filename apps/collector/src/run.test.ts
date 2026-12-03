@@ -162,6 +162,32 @@ describe('runCctvs', () => {
     expect(await failedRuns(db)).toBe(1);
   });
 
+  test('a failed CCTV save is recorded as a failure, not a success', async () => {
+    const real = await createTestDb();
+    const db: Db = {
+      query: (text, params) => real.query(text, params),
+      batch: () => Promise.reject(Object.assign(new Error('save failed'), { code: 'CCTV_SAVE' })),
+    };
+    const cctvs = vi.fn(async (type: 'ex' | 'its') => (type === 'ex' ? [cctv('e1')] : [cctv('i1')]));
+    const r = await runCctvs({ db, its: fakeIts({ cctvs }), timing, now: () => at('23:15') });
+    expect(r).toMatchObject({ status: 'failed', count: 2, code: 'CCTV_SAVE' });
+    expect(await getCctvs(real)).toEqual([]);
+    const rows = await real.query<{ ok: boolean; count: number }>('select ok, count from collector_runs order by id');
+    expect(rows).toEqual([{ ok: false, count: 0 }, { ok: false, count: 0 }]);
+    expect(await countRunsThisMonth(real, 'cctv', at('23:15'))).toBe(2);
+  });
+
+  test('a call still waiting to be saved uses up the monthly slot', async () => {
+    const db = await createTestDb();
+    for (let i = 0; i < 949; i++) await recordRun(db, 'cctv', true, 1, new Date(at('00:00').getTime() + i * 1000));
+    const cctvs = vi.fn(async (type: 'ex' | 'its') => [cctv(type)]);
+    const r = await runCctvs({ db, its: fakeIts({ cctvs }), timing, now: () => at('23:15') });
+    expect(cctvs.mock.calls.map((c) => c[0])).toEqual(['ex']);
+    expect(r).toEqual({ status: 'skipped-budget', count: 1 });
+    expect((await getCctvs(db)).map((c) => c.id)).toEqual(['ex']);
+    expect(await countRunsThisMonth(db, 'cctv', at('23:15'))).toBe(950);
+  });
+
   test('skips when the monthly budget is used up', async () => {
     const db = await createTestDb();
     for (let i = 0; i < 950; i++) await recordRun(db, 'cctv', true, 1, new Date(at('00:00').getTime() + i * 1000));
