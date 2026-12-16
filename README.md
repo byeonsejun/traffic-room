@@ -154,10 +154,10 @@ MapLibre 소스를 따라가 보니 원인은 흐르는 점선이었습니다. `
                        [Render 실시간 서버] ─────────┘              │ 스냅샷 · 교통 · 분석 API
                         송출 시각에 WebSocket으로 돌발 하나씩        │
                         SSE로 화면 공통 지표 ──────────────▶ [Vercel 화면] ◀── CCTV HLS를 브라우저가 직접 재생
- [cron-job.org] 10분마다 /health ──▶ Render (잠들지 않게)        고속도로 모양은 정적 파일(highways.json)
+ [cron-job.org · Actions] /health ──▶ Render (잠들지 않게)       고속도로 모양은 정적 파일(highways.json)
 ```
 
-화면은 Vercel Hobby, 실시간 서버는 Render 무료, DB는 Neon 무료, 지도는 키도 사용량 제한도 없는 OpenFreeMap 타일에 색을 직접 손본 스타일입니다. Render 무료 서버는 15분 동안 요청이 없으면 잠들어서, cron-job.org가 10분마다 깨웁니다. 서버가 잠들어 있어도 화면은 Vercel에서 먼저 뜨고 DB 스냅샷으로 지도를 채운 뒤, 연결되면 실시간으로 넘어갑니다. 무료 서버를 주는 Oracle Cloud나 국내 유료 서버는 카드 등록이 필요해서 뺐습니다.
+화면은 Vercel Hobby, 실시간 서버는 Render 무료, DB는 Neon 무료, 지도는 키도 사용량 제한도 없는 OpenFreeMap 타일에 색을 직접 손본 스타일입니다. Render 무료 서버는 15분 동안 요청이 없으면 잠들어서, cron-job.org가 10분마다 깨웁니다. 그런데 운영해 보니 cron-job.org는 이미 잠든 서버에는 1초 만에 실패하고 끝나서, 한 번 놓치면 계속 잠든 채로 남았습니다. 그래서 응답을 90초까지 기다리는 GitHub Actions 작업을 5분 어긋나게 하나 더 두었습니다. 서버가 잠들어 있어도 화면은 Vercel에서 먼저 뜨고 DB 스냅샷으로 지도를 채운 뒤, 연결되면 실시간으로 넘어갑니다. 무료 서버를 주는 Oracle Cloud나 국내 유료 서버는 카드 등록이 필요해서 뺐습니다.
 
 ## AI와 어떻게 나눠 일했나
 

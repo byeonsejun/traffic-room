@@ -156,7 +156,7 @@ plist를 고쳤을 때도 `bootout` 뒤에 다시 `bootstrap`한다.
 4. Vercel에서 Root Directory를 `apps/web`으로 import하고 `DATABASE_URL`, `NEXT_PUBLIC_REALTIME_URL`을 넣는다. 함수 지역이 `icn1`인지 Settings에서 본다.
 5. 나온 Vercel 도메인을 Render의 `ALLOWED_ORIGINS`에 추가한다. 이 값이 비어 있거나 도메인이 빠지면 서버는 모든 브라우저 접속을 거절한다.
 6. `https://<web>/maplibre-gl-worker.mjs`가 200을 돌려주는지 확인한다. 지도 워커 파일이라 404면 지도가 뜨지 않는다.
-7. cron-job.org에서 `https://<realtime>/health`를 10분마다 GET하게 해 서버가 잠들지 않도록 한다.
+7. cron-job.org에서 `https://<realtime>/health`를 10분마다 GET하게 해 서버가 잠들지 않도록 한다. cron-job.org는 잠든 서버에는 1초 만에 실패하고 깨우지 못한다. 그래서 `.github/workflows/keep-awake.yml`이 5분 어긋나게 90초까지 기다리며 한 번 더 부른다. 저장소에 60일 동안 커밋이 없으면 GitHub가 이 예약 실행을 멈추니, 그때는 Actions 탭에서 다시 켠다.
 8. 웹을 열어 "실시간 연결됨"과 CCTV 재생, 크게 보기를 확인한다.
 
 ## 2차(교통 속도) 배포 순서
