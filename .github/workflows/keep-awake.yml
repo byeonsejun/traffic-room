@@ -1,0 +1,21 @@
+# Render 무료 서버는 15분 동안 요청이 없으면 잠든다. cron-job.org가 10분마다 /health를 부르지만,
+# 잠든 서버에는 1초 만에 오류를 받고 끝나서 한 번 잠들면 다시 깨우지 못한다(2026-12-16 확인).
+# 이 워크플로는 응답을 90초까지 기다려 잠든 서버도 깨운다. cron-job.org와 5분 어긋나게 돌린다.
+name: keep-awake
+on:
+  schedule:
+    - cron: '5,15,25,35,45,55 * * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping realtime /health
+        run: |
+          curl --fail --silent --show-error --max-time 90 --retry 2 --retry-delay 10 \
+            -o /dev/null -w 'status %{http_code}, %{time_total}s\n' \
+            https://traffic-room-realtime.onrender.com/health
